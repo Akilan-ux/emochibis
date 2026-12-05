@@ -2,13 +2,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import { CHARACTERS, CharacterId } from '../data/characters';
 import { AuthUser, ChatMessage, EmotionalTelemetry, SessionSummary } from '../types';
 import {
-  CHARACTER_VOICES,
-  isSpeechRecognitionSupported,
-  speakAsCharacter,
-  startListening,
-  stopSpeaking,
-} from '../utils/voice';
-import {
   AlertTriangle,
   ArrowLeft,
   ArrowRightLeft,
@@ -16,14 +9,10 @@ import {
   FileHeart,
   Key,
   Loader2,
-  Mic,
-  MicOff,
   PhoneCall,
   Send,
   ShieldAlert,
   Sparkles,
-  Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 
@@ -69,13 +58,9 @@ export const FocusRoom: React.FC<FocusRoomProps> = ({
   const [summaryModalOpen, setSummaryModalOpen] = useState(false);
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summaryData, setSummaryData] = useState<SessionSummary | null>(null);
-  const [autoSpeak, setAutoSpeak] = useState(true);
-  const [characterVoices] = useState(CHARACTER_VOICES);
-  const [isListening, setIsListening] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const autoSentRef = useRef(false);
-  const stopListenRef = useRef<(() => void) | null>(null);
   const character = CHARACTERS[activeId];
   const latestTelemetry = telemetryHistory[telemetryHistory.length - 1] || null;
   const crisisDetected = telemetryHistory.some((t) => t.crisis_detected);
@@ -115,21 +100,7 @@ export const FocusRoom: React.FC<FocusRoomProps> = ({
         }
       })
       .catch(() => {});
-    return () => stopSpeaking();
   }, [authToken, initialCharacterId, user.name]);
-
-  const toggleMic = () => {
-    if (isListening) {
-      stopListenRef.current?.();
-      setIsListening(false);
-      return;
-    }
-    setIsListening(true);
-    stopListenRef.current = startListening(
-      (text) => setInput(text),
-      () => setIsListening(false)
-    );
-  };
 
   useEffect(() => {
     if (initialUserMessage && !autoSentRef.current) {
@@ -292,9 +263,6 @@ export const FocusRoom: React.FC<FocusRoomProps> = ({
       );
     } finally {
       setIsStreaming(false);
-      if (autoSpeak && fullReplyText.trim()) {
-        void speakAsCharacter(activeId, fullReplyText, characterVoices);
-      }
     }
   };
 
@@ -389,22 +357,6 @@ export const FocusRoom: React.FC<FocusRoomProps> = ({
 
           {/* Spotlight Controls */}
           <div className="w-full flex flex-wrap items-center justify-center gap-2">
-            <button
-              onClick={() => {
-                if (autoSpeak) stopSpeaking();
-                setAutoSpeak((v) => !v);
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
-                autoSpeak
-                  ? 'bg-amber-300 text-stone-900 border-amber-200'
-                  : 'bg-white/15 text-white border-white/25 hover:bg-white/25'
-              }`}
-              title={autoSpeak ? 'Auto-voice replies ON' : 'Auto-voice replies OFF'}
-            >
-              {autoSpeak ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
-              <span>{autoSpeak ? 'Voice On' : 'Muted'}</span>
-            </button>
-
             <button
               onClick={handleEndAndReflect}
               className="inline-flex items-center gap-1.5 rounded-full border border-white/25 bg-white/15 hover:bg-white/25 px-3 py-1.5 text-xs font-medium text-white transition cursor-pointer"
@@ -561,17 +513,6 @@ export const FocusRoom: React.FC<FocusRoomProps> = ({
                     <p className="whitespace-pre-wrap">
                       {msg.content || (isStreaming ? '…' : '')}
                     </p>
-                    {!isUser && msg.content && (
-                      <button
-                        type="button"
-                        onClick={() => void speakAsCharacter(msg.characterId, msg.content, characterVoices)}
-                        className="mt-1.5 inline-flex items-center gap-1 text-[10px] font-medium text-stone-400 hover:text-stone-700 transition cursor-pointer"
-                        title={`Play ${msgChar.name}'s voice`}
-                      >
-                        <Volume2 className="w-3 h-3" />
-                        <span>Play voice</span>
-                      </button>
-                    )}
                   </div>
                 </div>
               );
@@ -669,28 +610,10 @@ export const FocusRoom: React.FC<FocusRoomProps> = ({
                 placeholder={
                   crisisDetected
                     ? 'Conversation paused for safety — please use the resources above.'
-                    : isListening
-                    ? `Listening… speak to ${character.name}`
                     : `Share what's on your mind with ${character.name}…`
                 }
                 className="flex-1 resize-none bg-transparent px-3 py-2 text-sm text-stone-900 placeholder:text-stone-400 focus:outline-none max-h-32"
               />
-              {isSpeechRecognitionSupported() && (
-                <button
-                  type="button"
-                  onClick={toggleMic}
-                  disabled={isStreaming || crisisDetected}
-                  className={`inline-flex items-center justify-center w-10 h-10 rounded-xl transition shrink-0 cursor-pointer ${
-                    isListening
-                      ? 'bg-rose-500 text-white animate-pulse'
-                      : 'bg-stone-100 hover:bg-stone-200 text-stone-600'
-                  }`}
-                  title={isListening ? 'Stop microphone' : 'Speak with microphone'}
-                  aria-label="Toggle microphone"
-                >
-                  {isListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-                </button>
-              )}
               <button
                 type="submit"
                 disabled={!input.trim() || isStreaming || crisisDetected}

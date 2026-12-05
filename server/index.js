@@ -36,29 +36,6 @@ const CHAT_MODEL_PRIMARY = process.env.GEMINI_CHAT_MODEL || 'gemini-3.8-flash';
 const CHAT_MODEL_FALLBACK = 'gemini-2.5-flash';
 const TELEMETRY_MODEL_PRIMARY = process.env.GEMINI_TELEMETRY_MODEL || 'gemini-3.5-flash-lite';
 const TELEMETRY_MODEL_FALLBACK = 'gemini-2.5-flash-lite';
-const TTS_MODEL_PRIMARY = process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-tts';
-const TTS_MODEL_FALLBACK = 'gemini-2.5-flash-preview-tts';
-
-function pcmToWavBase64(pcmBase64, sampleRate = 24000, numChannels = 1, bitsPerSample = 16) {
-  const pcmBuffer = Buffer.from(pcmBase64, 'base64');
-  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
-  const blockAlign = (numChannels * bitsPerSample) / 8;
-  const wavHeader = Buffer.alloc(44);
-  wavHeader.write('RIFF', 0);
-  wavHeader.writeUInt32LE(36 + pcmBuffer.length, 4);
-  wavHeader.write('WAVE', 8);
-  wavHeader.write('fmt ', 12);
-  wavHeader.writeUInt32LE(16, 16);
-  wavHeader.writeUInt16LE(1, 20);
-  wavHeader.writeUInt16LE(numChannels, 22);
-  wavHeader.writeUInt32LE(sampleRate, 24);
-  wavHeader.writeUInt32LE(byteRate, 28);
-  wavHeader.writeUInt16LE(blockAlign, 32);
-  wavHeader.writeUInt16LE(bitsPerSample, 34);
-  wavHeader.write('data', 36);
-  wavHeader.writeUInt32LE(pcmBuffer.length, 40);
-  return Buffer.concat([wavHeader, pcmBuffer]).toString('base64');
-}
 
 function getApiKey(req) {
   const headerKey = req.headers['x-gemini-api-key'];
@@ -306,26 +283,7 @@ app.post('/api/chat/stream', async (req, res) => {
   }
 
   if (!apiKey) {
-    // Interactive Demo Mode streaming (with context awareness of user's past memory!)
-    let reply = buildDemoReply(characterId, lastUserMsg, messages.length);
-    if (user && messages.length <= 2) {
-      const past = getUserHistory(user.id, null, 6).filter((m) => m.role === 'user' && m.content !== lastUserMsg);
-      if (past.length > 0) {
-        reply = `${user.name}, I remember you mentioned earlier how things have been piling up (${past[0].content.slice(0, 55)}…). ${reply}`;
-      } else {
-        reply = `${user.name}, ${reply.charAt(0).toLowerCase()}${reply.slice(1)}`;
-      }
-    }
-    if (user) {
-      saveMessage(user.id, characterId, 'assistant', reply);
-    }
-    const words = reply.split(' ');
-    sendEvent({ mode: 'demo', model: 'emochi-demo-engine' });
-    for (let i = 0; i < words.length; i++) {
-      const chunk = (i === 0 ? '' : ' ') + words[i];
-      sendEvent({ text: chunk });
-      await new Promise((r) => setTimeout(r, 28));
-    }
+    sendEvent({ error: 'A Gemini API key is required so this real AI agent can respond.' });
     sendEvent({ done: true });
     return res.end();
   }
@@ -568,14 +526,37 @@ app.post('/api/chorus', async (req, res) => {
     };
   };
 
-  if (!apiKey || crisisDetected) {
-    return res.json({ mode: 'demo', chorus: buildDemoChorus() });
+  if (crisisDetected) {
+    const crisisLog = [
+      {
+        timestamp: new Date().toISOString().slice(11, 19),
+        level: 'decision',
+        actor: 'SAFETY GUARDRAIL',
+        message: 'Crisis keywords detected — routing immediately to human crisis support resources.',
+      },
+    ];
+    return res.json({ mode: 'safety', chorus: { ...buildDemoChorus(), terminal_logs: crisisLog } });
+  }
+
+  if (!apiKey) {
+    return res.status(400).json({
+      error: 'A Gemini API key is required so all 6 specialised AI agents can collaborate.',
+    });
   }
 
   const ai = new GoogleGenAI({ apiKey });
+  const nowTime = () => new Date().toISOString().slice(11, 19);
+  const terminalLogs = [
+    {
+      timestamp: nowTime(),
+      level: 'system',
+      actor: 'COUNCIL-ROUTER',
+      message: `Dispatching 6 specialised emotion agents in parallel (shared knowledge base + safety rules)...`,
+    },
+  ];
 
   try {
-    // Step B: Six Emochibi Agents Discuss in Parallel
+    // Step B: Six Specialised Emochibi Agents Analyze in Parallel
     const agentEntries = await Promise.all(
       COUNCIL_AGENT_IDS.map(async (agentId) => {
         const persona = CHARACTER_PERSONAS[agentId];
@@ -589,29 +570,46 @@ app.post('/api/chorus', async (req, res) => {
               maxOutputTokens: 512,
             },
           });
-          return r.text?.trim() || '';
+          return { text: r.text?.trim() || '', modelUsed: modelName };
         };
 
-        const demoFallback = buildDemoChorus().reactions[agentId];
+        let result;
         try {
-          const text = await runAgent(CHAT_MODEL_PRIMARY);
-          return [agentId, text.length >= 8 ? text : demoFallback];
+          result = await runAgent(CHAT_MODEL_PRIMARY);
         } catch (err) {
           if (isModelNotFoundError(err)) {
-            const text = await runAgent(CHAT_MODEL_FALLBACK);
-            return [agentId, text.length >= 8 ? text : demoFallback];
+            result = await runAgent(CHAT_MODEL_FALLBACK);
+          } else {
+            throw err;
           }
-          throw err;
         }
+        return [agentId, result.text, result.modelUsed];
       })
     );
 
-    const reactions = Object.fromEntries(agentEntries);
+    for (const [agentId, text, modelUsed] of agentEntries) {
+      const persona = CHARACTER_PERSONAS[agentId];
+      terminalLogs.push({
+        timestamp: nowTime(),
+        level: 'agent',
+        actor: `${persona.name} (${persona.emotion}) [${modelUsed}]`,
+        message: text,
+      });
+    }
+
+    const reactions = Object.fromEntries(agentEntries.map(([id, text]) => [id, text]));
     const councilTranscript = agentEntries
       .map(([id, line]) => `- ${CHARACTER_PERSONAS[id].name} (${CHARACTER_PERSONAS[id].emotion}): "${line}"`)
       .join('\n');
 
-    // Step C: Moderator-Chibi (Corgi Puppy Host) Reviews All 6 Perspectives & Coordinates Agent-to-Agent Comms
+    terminalLogs.push({
+      timestamp: nowTime(),
+      level: 'system',
+      actor: 'AGENT-BUS',
+      message: 'Agents sharing perspectives and collaborating before Moderator-Chibi decision...',
+    });
+
+    // Step C: Moderator-Chibi Reviews All 6 Perspectives, Facilitates Inter-Agent Discussion & Decides
     const MOD_SCHEMA = {
       type: Type.OBJECT,
       properties: {
@@ -619,6 +617,7 @@ app.post('/api/chorus', async (req, res) => {
         crisisDetected: { type: Type.BOOLEAN },
         moderatorSummary: { type: Type.STRING },
         suggestedCompanionId: { type: Type.STRING },
+        decisionReason: { type: Type.STRING },
         agentComms: {
           type: Type.ARRAY,
           items: {
@@ -632,72 +631,72 @@ app.post('/api/chorus', async (req, res) => {
           },
         },
       },
-      required: ['safetyApproved', 'crisisDetected', 'moderatorSummary', 'suggestedCompanionId', 'agentComms'],
+      required: [
+        'safetyApproved',
+        'crisisDetected',
+        'moderatorSummary',
+        'suggestedCompanionId',
+        'decisionReason',
+        'agentComms',
+      ],
     };
 
     const runModerator = async (modelName) => {
       const modRes = await ai.models.generateContent({
         model: modelName,
-        contents: `User situation: "${trimmed}"\n\nAll 6 Emochibi agents responded:\n${councilTranscript}\n\nAlso produce 4 brief agentComms messages (using ids: sunny, droplet, blaze, pip, jitters, haze, moderator) showing the agents coordinating with each other about this specific user situation.`,
+        contents: `User situation: "${trimmed}"\n\nAll 6 specialised Emochibi agents responded:\n${councilTranscript}\n\nProduce:\n1. agentComms: 4 concise inter-agent discussion messages (using ids: sunny, droplet, blaze, pip, jitters, haze, moderator) showing the agents listening to one another and discussing this user situation.\n2. suggestedCompanionId: best agent id to lead.\n3. decisionReason: 1 concise sentence explaining why that agent was chosen.\n4. moderatorSummary: balanced 1-2 sentence synthesis.`,
         config: {
           systemInstruction:
-            'You are Moderator-Chibi, a cute, warm kawaii Corgi puppy wearing a tiny pastel bow tie and holding a soft plush gavel on a cloud. Review all 6 emotional perspectives above, verify emotional safety, write a brief, balanced 1-2 sentence synthesis helping the user decide which companion (sunny, droplet, blaze, pip, jitters, haze) to talk to next, and summarize 4 short agent-to-agent coordination messages.',
+            'You are Moderator-Chibi, the council synthesizer in Emochi. Review all 6 emotional perspectives above, verify safety rules, facilitate 4 inter-agent discussion messages, and combine their perspectives into a balanced, practical next step.',
           responseMimeType: 'application/json',
           responseSchema: MOD_SCHEMA,
           temperature: 0.3,
           maxOutputTokens: 1024,
         },
       });
-      return JSON.parse(modRes.text);
+      return { review: JSON.parse(modRes.text), modelUsed: modelName };
     };
 
-    let modReview;
+    let modResult;
     try {
-      modReview = await runModerator(CHAT_MODEL_PRIMARY);
+      modResult = await runModerator(CHAT_MODEL_PRIMARY);
     } catch (err) {
       if (isModelNotFoundError(err)) {
-        modReview = await runModerator(CHAT_MODEL_FALLBACK);
+        modResult = await runModerator(CHAT_MODEL_FALLBACK);
       } else {
         throw err;
       }
     }
 
+    const modReview = modResult.review;
     const suggestedId = COUNCIL_AGENT_IDS.includes(modReview.suggestedCompanionId)
       ? modReview.suggestedCompanionId
       : 'droplet';
 
     const validIds = new Set([...COUNCIL_AGENT_IDS, 'moderator']);
-    const parsedComms = Array.isArray(modReview.agentComms)
+    const agentComms = Array.isArray(modReview.agentComms)
       ? modReview.agentComms
           .filter((c) => validIds.has(c?.from) && validIds.has(c?.to) && c?.message)
           .slice(0, 4)
       : [];
 
-    const agentComms =
-      parsedComms.length > 0
-        ? parsedComms
-        : [
-            {
-              from: 'droplet',
-              to: 'blaze',
-              message: `Let's validate the ${domain} hurt first before pushing for next steps.`,
-            },
-            {
-              from: 'blaze',
-              to: 'jitters',
-              message: `Agreed—channel this energy into one concrete step forward.`,
-            },
-            {
-              from: 'pip',
-              to: 'haze',
-              message: `Keep the pace gentle and emotionally safe right now.`,
-            },
-            {
-              from: 'sunny',
-              to: 'moderator',
-              message: `Passing all 6 perspectives to Moderator-Chibi — ${CHARACTER_PERSONAS[suggestedId].name} is our best lead.`,
-            },
-          ];
+    for (const comm of agentComms) {
+      const fromName = CHARACTER_PERSONAS[comm.from]?.name || comm.from;
+      const toName = CHARACTER_PERSONAS[comm.to]?.name || comm.to;
+      terminalLogs.push({
+        timestamp: nowTime(),
+        level: 'comms',
+        actor: `${fromName} -> ${toName}`,
+        message: comm.message,
+      });
+    }
+
+    terminalLogs.push({
+      timestamp: nowTime(),
+      level: 'decision',
+      actor: `Moderator-Chibi [${modResult.modelUsed}]`,
+      message: `DECISION: Selected ${CHARACTER_PERSONAS[suggestedId].name} (${CHARACTER_PERSONAS[suggestedId].emotion}). ${modReview.decisionReason || modReview.moderatorSummary}`,
+    });
 
     return res.json({
       mode: 'live',
@@ -708,79 +707,13 @@ app.post('/api/chorus', async (req, res) => {
         reactions,
         agent_comms: agentComms,
         moderator_summary: modReview.moderatorSummary,
+        terminal_logs: terminalLogs,
       },
     });
-  } catch {
-    return res.json({ mode: 'demo-fallback', chorus: buildDemoChorus() });
-  }
-});
-
-app.post('/api/tts', async (req, res) => {
-  const { characterId = 'moderator', voiceId = 'Kore', speechMetadata = {} } = req.body || {};
-  const spokenText = String(speechMetadata?.text || '').trim();
-  const emotionStyle = String(speechMetadata?.emotionStyle || 'warm and supportive').trim();
-
-  if (!spokenText) {
-    return res.status(400).json({ error: 'speechMetadata.text is required' });
-  }
-
-  const apiKey = getApiKey(req);
-  if (!apiKey) {
-    return res.status(400).json({ error: 'Gemini API key is required for gemini-3.8-flash-tts' });
-  }
-
-  const ai = new GoogleGenAI({ apiKey });
-  const runTts = async (modelName) => {
-    const response = await ai.models.generateContent({
-      model: modelName,
-      contents: `Speak the following line in a ${emotionStyle} tone (character: ${characterId}):\n"${spokenText}"`,
-      config: {
-        responseModalities: ['AUDIO'],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: {
-              voiceName: String(voiceId || 'Kore'),
-            },
-          },
-        },
-      },
-    });
-
-    const parts = response?.candidates?.[0]?.content?.parts || [];
-    const audioPart = parts.find((p) => p?.inlineData?.data);
-    if (!audioPart?.inlineData?.data) {
-      throw new Error('No audio inlineData returned from Gemini TTS');
-    }
-
-    const rawMime = String(audioPart.inlineData.mimeType || 'audio/wav');
-    let audioBase64 = audioPart.inlineData.data;
-    if (!rawMime.toLowerCase().includes('wav')) {
-      const rateMatch = rawMime.match(/rate=(\d+)/i);
-      const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
-      audioBase64 = pcmToWavBase64(audioBase64, sampleRate, 1, 16);
-    }
-
-    return {
-      audioBase64,
-      mimeType: 'audio/wav',
-      voiceId,
-      model: modelName,
-    };
-  };
-
-  try {
-    const result = await runTts(TTS_MODEL_PRIMARY);
-    return res.json(result);
   } catch (err) {
-    if (isModelNotFoundError(err) && TTS_MODEL_PRIMARY !== TTS_MODEL_FALLBACK) {
-      try {
-        const result = await runTts(TTS_MODEL_FALLBACK);
-        return res.json(result);
-      } catch (fallbackErr) {
-        return res.status(502).json({ error: fallbackErr?.message || 'Gemini TTS failed' });
-      }
-    }
-    return res.status(502).json({ error: err?.message || 'Gemini TTS failed' });
+    return res.status(502).json({
+      error: err?.message || 'Real Gemini multi-agent council failed.',
+    });
   }
 });
 
