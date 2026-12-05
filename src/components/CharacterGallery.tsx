@@ -156,7 +156,10 @@ export const CharacterGallery: React.FC<CharacterGalleryProps> = ({
     if (council.moderatorSummary) {
       items.push({ characterId: 'moderator', text: council.moderatorSummary });
     }
-    void speakSequence(items, (active) => setSpeakingId(active), characterVoices);
+    setCouncilError('');
+    void speakSequence(items, (active) => setSpeakingId(active), characterVoices, (msg) =>
+      setCouncilError(msg)
+    );
   };
 
   const toggleMic = () => {
@@ -411,7 +414,10 @@ export const CharacterGallery: React.FC<CharacterGalleryProps> = ({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          void speakAsCharacter(char.id, bubbleText, characterVoices);
+                          setCouncilError('');
+                          void speakAsCharacter(char.id, bubbleText, characterVoices, (msg) =>
+                            setCouncilError(msg)
+                          );
                         }}
                         title={`Hear ${char.name}'s voice`}
                         className="absolute top-2 right-2 p-1 rounded-full text-stone-500 hover:text-stone-900 hover:bg-black/5 transition cursor-pointer"
@@ -465,7 +471,12 @@ export const CharacterGallery: React.FC<CharacterGalleryProps> = ({
               <div className="flex flex-wrap items-center justify-center gap-2 mb-1.5">
                 <button
                   type="button"
-                  onClick={() => void speakAsCharacter('moderator', council.moderatorSummary, characterVoices)}
+                  onClick={() => {
+                    setCouncilError('');
+                    void speakAsCharacter('moderator', council.moderatorSummary, characterVoices, (msg) =>
+                      setCouncilError(msg)
+                    );
+                  }}
                   title="Hear Moderator-Chibi's voice (TTS)"
                   className="inline-flex items-center gap-1 rounded-full bg-stone-100 hover:bg-stone-200 px-2.5 py-0.5 text-[11px] font-medium text-stone-700 transition cursor-pointer"
                 >

@@ -1,5 +1,11 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
+import fs from 'fs';
 import express from 'express';
+
+dotenv.config();
+if (!process.env.GEMINI_API_KEY && fs.existsSync('myapi.env')) {
+  dotenv.config({ path: 'myapi.env' });
+}
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';

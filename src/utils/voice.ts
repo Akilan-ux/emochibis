@@ -49,16 +49,42 @@ export interface SpeechMetadata {
   emotionStyle: string;
 }
 
-let activeAudio: HTMLAudioElement | null = null;
+// 1-sample silent WAV to unlock HTMLAudioElement synchronously inside user click gestures
+const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
+let sharedAudio: HTMLAudioElement | null = null;
 let activeBlobUrl: string | null = null;
 let sequenceCancelled = false;
 
+function getSharedAudio(): HTMLAudioElement {
+  if (!sharedAudio) {
+    sharedAudio = new Audio();
+  }
+  return sharedAudio;
+}
+
+function unlockAudioElementSync() {
+  try {
+    const audio = getSharedAudio();
+    audio.src = SILENT_WAV_DATA_URI;
+    const p = audio.play();
+    if (p) {
+      p.then(() => audio.pause()).catch(() => {});
+    }
+  } catch {
+    // Ignore unlock errors
+  }
+}
+
 export function stopSpeaking() {
   sequenceCancelled = true;
-  if (activeAudio) {
-    activeAudio.pause();
-    activeAudio.src = '';
-    activeAudio = null;
+  if (sharedAudio) {
+    sharedAudio.onended = null;
+    sharedAudio.onerror = null;
+    sharedAudio.pause();
+    sharedAudio.removeAttribute('src');
+    sharedAudio.load();
   }
   if (activeBlobUrl) {
     URL.revokeObjectURL(activeBlobUrl);
@@ -79,7 +105,8 @@ function base64WavToBlobUrl(base64Data: string, mimeType = 'audio/wav'): string 
 async function fetchCharacterTtsBlobUrl(
   characterId: CharacterId,
   rawText: string,
-  voiceMap: Record<CharacterId, CharacterVoiceConfig> = CHARACTER_VOICES
+  voiceMap: Record<CharacterId, CharacterVoiceConfig> = CHARACTER_VOICES,
+  onError?: (msg: string) => void
 ): Promise<string | null> {
   const cleanText = rawText.replace(/[\u{1F300}-\u{1FAFF}]/gu, '').trim();
   if (!cleanText) return null;
@@ -107,6 +134,10 @@ async function fetchCharacterTtsBlobUrl(
   });
 
   if (!res.ok) {
+    const errPayload = await res.json().catch(() => ({}));
+    const msg = errPayload?.error || `TTS failed (${res.status})`;
+    console.error('[Emochi TTS]', msg);
+    onError?.(msg);
     return null;
   }
 
@@ -115,16 +146,18 @@ async function fetchCharacterTtsBlobUrl(
   return base64WavToBlobUrl(data.audioBase64, data.mimeType || 'audio/wav');
 }
 
-function playBlobUrl(blobUrl: string): Promise<void> {
+function playBlobUrl(blobUrl: string, onError?: (msg: string) => void): Promise<void> {
   return new Promise((resolve) => {
-    const audio = new Audio(blobUrl);
-    activeAudio = audio;
+    const audio = getSharedAudio();
+    if (activeBlobUrl && activeBlobUrl !== blobUrl) {
+      URL.revokeObjectURL(activeBlobUrl);
+    }
     activeBlobUrl = blobUrl;
+    audio.src = blobUrl;
 
     const cleanup = () => {
-      if (activeAudio === audio) {
-        activeAudio = null;
-      }
+      audio.onended = null;
+      audio.onerror = null;
       if (activeBlobUrl === blobUrl) {
         URL.revokeObjectURL(blobUrl);
         activeBlobUrl = null;
@@ -135,36 +168,47 @@ function playBlobUrl(blobUrl: string): Promise<void> {
     };
 
     audio.onended = cleanup;
-    audio.onerror = cleanup;
-    audio.play().catch(cleanup);
+    audio.onerror = () => {
+      onError?.('Audio playback failed in browser.');
+      cleanup();
+    };
+    audio.play().catch((err) => {
+      console.error('[Emochi TTS play error]', err);
+      onError?.(err?.message || 'Browser blocked audio playback.');
+      cleanup();
+    });
   });
 }
 
 export async function speakAsCharacter(
   characterId: CharacterId,
   rawText: string,
-  voiceMap: Record<CharacterId, CharacterVoiceConfig> = CHARACTER_VOICES
+  voiceMap: Record<CharacterId, CharacterVoiceConfig> = CHARACTER_VOICES,
+  onError?: (msg: string) => void
 ): Promise<void> {
   if (typeof window === 'undefined') return;
   stopSpeaking();
   sequenceCancelled = false;
+  unlockAudioElementSync();
 
   try {
-    const blobUrl = await fetchCharacterTtsBlobUrl(characterId, rawText, voiceMap);
+    const blobUrl = await fetchCharacterTtsBlobUrl(characterId, rawText, voiceMap, onError);
     if (!blobUrl || sequenceCancelled) {
       if (blobUrl) URL.revokeObjectURL(blobUrl);
       return;
     }
-    await playBlobUrl(blobUrl);
-  } catch {
-    // Ignore audio playback errors
+    await playBlobUrl(blobUrl, onError);
+  } catch (err) {
+    console.error('[Emochi TTS]', err);
+    onError?.('Could not reach Gemini TTS service.');
   }
 }
 
 export async function speakSequence(
   items: Array<{ characterId: CharacterId; text: string }>,
   onActiveChange?: (characterId: CharacterId | null) => void,
-  voiceMap: Record<CharacterId, CharacterVoiceConfig> = CHARACTER_VOICES
+  voiceMap: Record<CharacterId, CharacterVoiceConfig> = CHARACTER_VOICES,
+  onError?: (msg: string) => void
 ): Promise<void> {
   if (typeof window === 'undefined' || items.length === 0) {
     onActiveChange?.(null);
@@ -173,18 +217,42 @@ export async function speakSequence(
 
   stopSpeaking();
   sequenceCancelled = false;
+  unlockAudioElementSync();
 
-  for (const item of items) {
+  let nextPromise: Promise<string | null> | null = fetchCharacterTtsBlobUrl(
+    items[0].characterId,
+    items[0].text,
+    voiceMap,
+    onError
+  );
+
+  for (let i = 0; i < items.length; i++) {
     if (sequenceCancelled) break;
+    const item = items[i];
     onActiveChange?.(item.characterId);
+
     try {
-      const blobUrl = await fetchCharacterTtsBlobUrl(item.characterId, item.text, voiceMap);
+      const blobUrl = await nextPromise;
       if (sequenceCancelled) {
         if (blobUrl) URL.revokeObjectURL(blobUrl);
         break;
       }
+
+      // Prefetch the next character's TTS audio while the current one plays
+      if (i + 1 < items.length) {
+        const nextItem = items[i + 1];
+        nextPromise = fetchCharacterTtsBlobUrl(
+          nextItem.characterId,
+          nextItem.text,
+          voiceMap,
+          onError
+        );
+      } else {
+        nextPromise = null;
+      }
+
       if (blobUrl) {
-        await playBlobUrl(blobUrl);
+        await playBlobUrl(blobUrl, onError);
       }
     } catch {
       // Continue to next item
